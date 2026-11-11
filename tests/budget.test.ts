@@ -1,0 +1,395 @@
+import { describe, expect, mock, test } from 'claude-code/testing'
+import type { On, SessionRateLimit } from 'claude-code'
+
+// Mercredi 11 nov. 2026, 22:00 à Paris (21:00 UTC, heure d'hiver).
+const WED_22H_PARIS = Date.UTC(2026, 10, 11, 21, 0)
+// Reset : mardi 17 nov. 2026, 21:00 à Paris = 20:00 UTC.
+const RESET = '2026-11-17T20:00:00.000Z'
+const NEXT_RESET = '2026-11-24T20:00:00.000Z'
+const DAY = 24 * 3_600_000
+
+const BAND = {
+  plugin: 'budget-quotidien',
+  component: 'AbovePrompt',
+  requestId: 'above-prompt',
+  props: {
+    hasSurvey: false,
+    isCollapsed: false,
+    isWorking: false,
+    maxRows: 4,
+    bodyColumns: 120,
+    scroll: { offset: 0, bodyRows: 4 },
+    view: {},
+  },
+} as const
+
+type World = {
+  limits: SessionRateLimit[]
+  toasts: string[]
+  aborted: string[]
+}
+
+/** Le monde sous le mod : usage, store, horloge, commandes, toasts. */
+function world(on: On, limits: SessionRateLimit[], store: Record<string, unknown> = {}, now = WED_22H_PARIS) {
+  const w: World = { limits, toasts: [], aborted: [] }
+  const clock = mock.clock(on, { now })
+  mock.store(on, store)
+  on('session.usage', () => ({
+    value: { startedAt: 0, context: { window: 200_000 }, rateLimits: w.limits },
+  }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.measure', (_, e) => ({ changed: e.changed }))
+  on('command.register', () => ({ value: { command: 'budget' } }))
+  on('prompt.submit', (_, e) => ({ text: e.text }))
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('turn.abort', (_, e) => {
+    w.aborted.push(e.turnId)
+    return { value: undefined }
+  })
+  on('ui.toast', (_, e) => {
+    w.toasts.push(e.text)
+    return { value: undefined }
+  })
+  return { w, clock }
+}
+
+const week = (percentUsed: number, resetsAt: string | undefined = RESET): SessionRateLimit[] => [
+  { kind: 'five_hour', percentUsed: 3, resetsAt: '2026-11-11T23:00:00.000Z' },
+  resetsAt === undefined ? { kind: 'seven_day', percentUsed } : { kind: 'seven_day', percentUsed, resetsAt },
+]
+
+async function start($: any) {
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+}
+
+async function measure($: any, w: World) {
+  await $.session.measure({ context: { window: 200_000 }, rateLimits: w.limits, changed: ['rateLimits'] })
+}
+
+async function submit($: any, text: string) {
+  return $.prompt.submit({ text, wait: false })
+}
+
+async function codexCmd($: any, args: string) {
+  return $.command.run({ command: 'codex', args })
+}
+
+async function budgetCmd($: any, args = '') {
+  return $.command.run({ command: 'budget', args })
+}
+
+describe('budget-quotidien', () => {
+  test('jour normal : baseline au début de période, budget sur les périodes restantes', async ($, on) => {
+    const { w } = world(on, week(40))
+    await start($)
+    // 6 périodes restantes (mer., jeu., ven., sam., dim., lun.) : ceil(60 / 6) = 10.
+    w.limits = week(45)
+    await measure($, w)
+
+    const r = await submit($, 'bonjour')
+    expect(r.drop).toBeUndefined()
+    expect(r.text).toBe('bonjour')
+
+    const detail = await budgetCmd($)
+    expect(detail.text).toContain('Baseline (début de période) : 40 %')
+    expect(detail.text).toContain('Budget du jour : 10 %')
+    expect(detail.text).toContain('Consommé aujourd’hui : 5 %')
+    expect(detail.text).toContain('Périodes restantes (dont aujourd’hui) : 6')
+    expect(detail.text).toContain('Réserve : 0 %')
+
+    for (const surface of ['terminal', 'desktop'] as const) {
+      const ui = await $.ui.mount({ ...BAND, surface })
+      const band = await ui.find({ type: 'Text', text: /Aujourd'hui/ })
+      expect(band?.text).toBe("Aujourd'hui 5 % / 10 % · Semaine 45 % · reset mardi 21h (dans 143 h)")
+      await ui.unmount()
+    }
+  })
+
+  test('réserve configurable', { options: { reserve: 6 } }, async ($, on) => {
+    world(on, week(40))
+    await start($)
+    // ceil((100 - 40 - 6) / 6) = 9
+    expect((await budgetCmd($)).text).toContain('Budget du jour : 9 %')
+  })
+
+  test('dépassement : prompt refusé avec budget, consommation et heure de déblocage ; toasts 80 puis 100', async ($, on) => {
+    const { w } = world(on, week(40))
+    await start($)
+
+    w.limits = week(48)
+    await measure($, w)
+    expect(w.toasts).toEqual(['80 % du budget du jour : 8 % / 10 %.'])
+
+    w.limits = week(50)
+    await measure($, w)
+    expect(w.toasts[1]).toBe('Budget du jour atteint : 10 % / 10 %. Déblocage jeudi 21h.')
+
+    const r = await submit($, 'encore un prompt')
+    expect(r.drop).toContain('10 % consommés sur 10 % autorisés')
+    expect(r.drop).toContain('jeudi 21h')
+    expect(r.drop).toContain('/codex <tâche>')
+
+    // Dépannage : +5 points pour aujourd'hui seulement.
+    const plus = await budgetCmd($, '+5')
+    expect(plus.text).toContain('15 %')
+    expect(plus.text).toContain('5 emprunté(s) sur les jours suivants')
+    expect((await submit($, 'après dépannage')).drop).toBeUndefined()
+  })
+
+  test('/budget off lève le blocage, /budget on le remet', async ($, on) => {
+    const { w } = world(on, week(40))
+    await start($)
+    w.limits = week(52)
+    await measure($, w)
+    expect((await submit($, 'x')).drop).toBeDefined()
+
+    await budgetCmd($, 'off')
+    expect((await submit($, 'x')).drop).toBeUndefined()
+    const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+    expect((await ui.find({ type: 'Text', text: /blocage off/ }))?.text).toContain('blocage off')
+    await ui.unmount()
+
+    await budgetCmd($, 'on')
+    expect((await submit($, 'x')).drop).toBeDefined()
+  })
+
+  test('prompt "/" : jamais bloqué, même hors budget', async ($, on) => {
+    const { w } = world(on, week(40))
+    await start($)
+    w.limits = week(60)
+    await measure($, w)
+    expect((await submit($, 'texte')).drop).toBeDefined()
+    expect((await submit($, '/budget')).drop).toBeUndefined()
+    expect((await submit($, '  /compact')).drop).toBeUndefined()
+  })
+
+  test('nouveau jour : à 21h la baseline repart du percentUsed courant', async ($, on) => {
+    const { w, clock } = world(on, week(40))
+    await start($)
+    w.limits = week(52)
+    await measure($, w)
+    expect((await submit($, 'x')).drop).toBeDefined()
+
+    await clock.advance(DAY) // jeudi 22:00 Paris
+    await measure($, w)
+    const detail = await budgetCmd($)
+    // ceil((100 - 52) / 5) = 10, consommé 0
+    expect(detail.text).toContain('Baseline (début de période) : 52 %')
+    expect(detail.text).toContain('Budget du jour : 10 %')
+    expect(detail.text).toContain('Consommé aujourd’hui : 0 %')
+    expect(detail.text).toContain('Périodes restantes (dont aujourd’hui) : 5')
+    expect((await submit($, 'x')).drop).toBeUndefined()
+  })
+
+  test('nouvelle semaine : resetsAt change ou percentUsed baisse, tout repart à zéro', async ($, on) => {
+    const { w } = world(on, week(40))
+    await start($)
+    w.limits = week(55)
+    await measure($, w)
+    expect((await submit($, 'x')).drop).toBeDefined()
+
+    // percentUsed baisse sous la baseline (reset anticipé) : nouvelle semaine.
+    w.limits = week(1)
+    await measure($, w)
+    expect((await budgetCmd($)).text).toContain('Baseline (début de période) : 1 %')
+    expect((await submit($, 'x')).drop).toBeUndefined()
+
+    // resetsAt change : nouvelle semaine, 7 périodes jusqu'au mardi suivant.
+    w.limits = week(2, NEXT_RESET)
+    await measure($, w)
+    const detail = await budgetCmd($)
+    expect(detail.text).toContain('Baseline (début de période) : 2 %')
+    expect(detail.text).toContain('Périodes restantes (dont aujourd’hui) : 7')
+    expect(detail.text).toContain('Budget du jour : 14 %') // ceil(98 / 7)
+  })
+
+  test('resetsAt absent : prochain mardi 21h00 Europe/Paris', async ($, on) => {
+    world(on, week(40, undefined))
+    await start($)
+    const detail = await budgetCmd($)
+    expect(detail.text).toContain('reset mardi 21h')
+    expect(detail.text).toContain('Périodes restantes (dont aujourd’hui) : 6')
+  })
+
+  test('rateLimits absents : jamais bloquant, « usage inconnu »', async ($, on) => {
+    const { w } = world(on, [])
+    await start($)
+    await measure($, w)
+    expect((await submit($, 'x')).drop).toBeUndefined()
+    expect((await budgetCmd($)).text).toContain('usage inconnu')
+    const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+    expect((await ui.find({ type: 'Text', text: /usage inconnu/ }))?.text).toContain('usage inconnu')
+    await ui.unmount()
+
+    // Au measure suivant, les rateLimits arrivent : le calcul reprend.
+    w.limits = week(40)
+    await measure($, w)
+    expect((await budgetCmd($)).text).toContain('Budget du jour : 10 %')
+  })
+
+  test('réserve-cagnotte : /budget +N pioche dedans sans toucher aux autres jours', { options: { reserve: 5 } }, async ($, on) => {
+    const { w, clock } = world(on, week(40))
+    await start($)
+    // ceil((100 - 40 - 5) / 6) = 10
+    expect((await budgetCmd($)).text).toContain('Réserve : 5 % (reste 5 % cette semaine)')
+
+    const plus = await budgetCmd($, '+3')
+    expect(plus.text).toContain('13 % aujourd’hui')
+    expect(plus.text).toContain('3 pris dans la réserve (reste 2 %)')
+    expect(plus.text).not.toContain('emprunté')
+
+    // Au-delà de la cagnotte : le surplus est emprunté.
+    const more = await budgetCmd($, '+4')
+    expect(more.text).toContain('2 pris dans la réserve (reste 0 %)')
+    expect(more.text).toContain('2 emprunté(s) sur les jours suivants')
+
+    // Lendemain : la cagnotte est vide, elle n'est plus retenue sur le budget.
+    w.limits = week(55)
+    await clock.advance(DAY)
+    await measure($, w)
+    const detail = await budgetCmd($)
+    expect(detail.text).toContain('Réserve : 5 % (reste 0 % cette semaine)')
+    expect(detail.text).toContain('Budget du jour : 9 %') // ceil((100 - 55 - 0) / 5)
+  })
+
+  test('jour sans utilisation : le budget des jours suivants monte tout seul', { options: { reserve: 5 } }, async ($, on) => {
+    const { w, clock } = world(on, week(0))
+    await start($)
+    expect((await budgetCmd($)).text).toContain('Budget du jour : 16 %') // ceil(95 / 6)
+    await clock.advance(DAY)
+    await measure($, w)
+    expect((await budgetCmd($)).text).toContain('Budget du jour : 19 %') // ceil(95 / 5)
+  })
+
+  test('dernier jour : la cagnotte restante est rendue', { options: { reserve: 5 } }, async ($, on) => {
+    // Lundi 16 nov., 22:00 à Paris : la dernière période avant le reset de mardi 21h.
+    world(on, week(80), {}, Date.UTC(2026, 10, 16, 21, 0))
+    await start($)
+    const detail = await budgetCmd($)
+    expect(detail.text).toContain('Périodes restantes (dont aujourd’hui) : 1')
+    expect(detail.text).toContain('Budget du jour : 20 %') // 100 - 80, réserve incluse
+    expect(detail.text).toContain('dernier jour')
+  })
+
+  test('début de session sans rateLimits : bloqué d’après la dernière mesure de la période', async ($, on) => {
+    const now = WED_22H_PARIS
+    const stored = {
+      v: 1,
+      resetMs: Date.parse(RESET),
+      periodStart: Date.UTC(2026, 10, 11, 20, 0),
+      baseline: 40,
+      bonus: 0,
+      toasted: [80, 100],
+      lastPercent: 52,
+      lastSeen: now - 60_000,
+    }
+    world(on, [], { state: stored }, now)
+    await start($)
+    const r = await submit($, 'x')
+    expect(r.drop).toContain('dernière mesure connue')
+    expect(r.drop).toContain('12 % consommés sur 10 %')
+    const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+    expect((await ui.find({ type: 'Text', text: /Aujourd'hui/ }))?.text).toContain("Aujourd'hui 12 % / 10 %")
+    await ui.unmount()
+  })
+
+  test('dernière mesure d’une période passée : ignorée, le prompt passe', async ($, on) => {
+    const stored = {
+      v: 1,
+      resetMs: Date.parse(RESET),
+      periodStart: Date.UTC(2026, 10, 10, 20, 0), // la veille
+      baseline: 40,
+      bonus: 0,
+      toasted: [],
+      lastPercent: 60,
+      lastSeen: WED_22H_PARIS - DAY,
+    }
+    world(on, [], { state: stored })
+    await start($)
+    expect((await submit($, 'x')).drop).toBeUndefined()
+  })
+
+  test('état du store illisible : ignoré, le prompt passe', async ($, on) => {
+    world(on, week(40), { state: { v: 99, garbage: true } })
+    await start($)
+    expect((await submit($, 'x')).drop).toBeUndefined()
+  })
+
+  test('option interrompre_tour : le tour en cours est arrêté au dépassement', { options: { interrompre_tour: true } }, async ($, on) => {
+    const { w } = world(on, week(40))
+    await start($)
+    await $.turn.start({ text: 'long', turnId: 't1' })
+    w.limits = week(51)
+    await measure($, w)
+    expect(w.aborted).toEqual(['t1'])
+  })
+
+  test('option interrompre_tour désactivée par défaut', async ($, on) => {
+    const { w } = world(on, week(40))
+    await start($)
+    await $.turn.start({ text: 'long', turnId: 't1' })
+    w.limits = week(51)
+    await measure($, w)
+    expect(w.aborted).toEqual([])
+  })
+  describe('/codex', () => {
+    test('lance codex exec en full auto, puis toast et résultat en note', async ($, on) => {
+      const { w, clock } = world(on, week(40))
+      const session = mock.session(on)
+      const spawned: string[][] = []
+      on('process.spawn', async function* (_, e) {
+        spawned.push([...e.argv])
+        yield { stream: 'stderr' as const, text: 'thinking…\n' }
+        yield { stream: 'stdout' as const, text: 'Tests corrigés, 2 fichiers modifiés.\n' }
+        return { value: { code: 0, signal: null } }
+      })
+      await start($)
+
+      const r = await codexCmd($, 'corrige les tests')
+      expect(r.text).toContain('Codex lancé en arrière-plan')
+      await clock.settle()
+
+      expect(spawned).toEqual([
+        ['codex', 'exec', '-s', 'workspace-write', '--approve-for-me', '--skip-git-repo-check', 'corrige les tests'],
+      ])
+      expect(w.toasts.some(t => t.startsWith('Codex a fini'))).toBe(true)
+      const notes = session.appended().filter(row => row.message.type === 'system')
+      expect(JSON.stringify(notes)).toContain('Tests corrigés, 2 fichiers modifiés.')
+      expect((await codexCmd($, 'last')).text).toContain('Codex — terminé')
+    })
+
+    test('codex absent du PATH : essaie /opt/homebrew/bin/codex', async ($, on) => {
+      const { clock } = world(on, week(40))
+      const tried: string[] = []
+      on('process.spawn', async function* (_, e) {
+        tried.push(e.argv[0] ?? '')
+        if (e.argv[0] === 'codex') throw new Error('ENOENT')
+        yield { stream: 'stdout' as const, text: 'ok' }
+        return { value: { code: 0, signal: null } }
+      })
+      await start($)
+      await codexCmd($, 'tâche')
+      await clock.settle()
+      expect(tried).toEqual(['codex', '/opt/homebrew/bin/codex'])
+      expect((await codexCmd($, 'last')).text).toContain('terminé')
+    })
+
+    test('une seule tâche à la fois, /codex stop l’arrête', async ($, on) => {
+      const { w, clock } = world(on, week(40))
+      on('process.spawn', async function* () {
+        yield { stream: 'stdout' as const, text: 'début' }
+        await clock.sleep(60_000)
+        return { value: { code: 0, signal: null } }
+      })
+      await start($)
+      await codexCmd($, 'longue tâche')
+      await clock.settle()
+      expect((await codexCmd($, 'autre')).text).toContain('tourne déjà')
+      expect((await codexCmd($, 'stop')).text).toContain('Arrêt')
+      // Le faux Codex dort sur l'horloge simulée : on la fait avancer pour qu'il rende la main.
+      await clock.advance(60_000)
+      expect(w.toasts.some(t => t.includes('arrêté'))).toBe(true)
+      expect((await codexCmd($, 'stop')).text).toContain('Aucune tâche')
+    })
+  })
+})

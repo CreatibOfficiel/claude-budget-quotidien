@@ -1,0 +1,99 @@
+# budget-quotidien
+
+Mod Claude Code qui découpe la limite hebdomadaire de l'abonnement (fenêtre `seven_day`) en budgets quotidiens,
+affiche où tu en es au-dessus du prompt et bloque les prompts une fois le budget du jour atteint.
+Fonctionne dans le CLI et dans l'onglet Code de Claude Desktop.
+
+## Installation
+
+Il faut Claude Code **v2.1.287 ou plus récent** (`claude --version`) et un abonnement Claude (Pro/Max/Team) :
+avec une clé API il n'y a pas de limite hebdomadaire, le mod affiche alors « usage inconnu » et ne bloque rien.
+
+**Dans une session Claude Code (terminal)** :
+
+```
+/plugin install budget-quotidien --marketplace CreatibOfficiel/claude-budget-quotidien
+```
+
+Réponds `y` pour ajouter la marketplace, puis choisis la portée (user, pour toutes tes sessions).
+
+**Depuis un shell** :
+
+```bash
+claude plugin install budget-quotidien --marketplace CreatibOfficiel/claude-budget-quotidien
+```
+
+**Dans Claude Desktop** (où `/plugin` n'est pas disponible) : clique sur **+** à côté de la zone de saisie, puis
+**Plugins**, **Add marketplace** avec `CreatibOfficiel/claude-budget-quotidien`, puis **Add plugin**.
+Un mod installé depuis le terminal au niveau user est aussi chargé par les sessions de l'onglet Code de Desktop.
+
+Le mod est actif dès la session suivante : une ligne `Aujourd'hui X % / Y % · Semaine Z % · reset …` apparaît
+au-dessus du prompt, et `/budget` affiche le détail.
+
+### Pour le modifier depuis un clone local
+
+```bash
+git clone https://github.com/CreatibOfficiel/claude-budget-quotidien.git
+claude --plugin-dir ./claude-budget-quotidien
+```
+
+Ou, pour que le CLI et Desktop le chargent toujours, dans `~/.claude/settings.json` :
+
+```json
+{ "env": { "CLAUDE_CODE_PLUGIN_DIRS": "/chemin/vers/claude-budget-quotidien" } }
+```
+
+## Fonctionnement
+
+- Chaque période de 24 h commence à l'heure du reset hebdomadaire. Le mod lit l'heure exacte (`resetsAt`) renvoyée
+  par Claude ; si elle manque, il prend le prochain **mardi 21h00, heure de Paris**.
+- Au début de chaque période, le pourcentage hebdomadaire consommé est enregistré comme *baseline*.
+- Budget du jour = (100 − baseline − réserve) / périodes restantes, arrondi au supérieur. Un jour peu utilisé
+  augmente donc automatiquement le budget des jours suivants.
+- Consommation du jour = pourcentage actuel − baseline. Si le pourcentage baisse ou si `resetsAt` change,
+  c'est une nouvelle semaine : tout repart à zéro.
+- Une fois le budget atteint, les prompts sont refusés avec le budget, la consommation et l'heure de déblocage.
+  Les commandes `/…` passent toujours. En début de session, sans mesure fraîche, le blocage s'appuie sur la dernière
+  mesure enregistrée pour la période en cours. Si le mod plante, le prompt passe.
+- Toasts à 80 % et 100 % du budget du jour ; la ligne au-dessus du prompt passe en rouge à 80 %.
+- L'état est gardé dans le stockage du mod, partagé entre le CLI et Desktop.
+
+## Commandes
+
+| Commande | Effet |
+| --- | --- |
+| `/budget` | Détail : baseline, budget du jour, consommé, périodes restantes, réserve |
+| `/budget +N` | Ajoute N points au budget du jour, pris d'abord dans la réserve, le surplus emprunté sur les jours suivants |
+| `/budget off` / `/budget on` | Désactive / réactive le blocage (l'affichage reste) |
+| `/codex <tâche>` | Confie la tâche à [Codex CLI](https://github.com/openai/codex) en arrière-plan, sans token Claude |
+| `/codex last` / `/codex stop` | Réaffiche le dernier résultat Codex / arrête la tâche en cours |
+
+`/codex` lance `codex exec -s workspace-write --approve-for-me` dans le dossier de la session : Codex n'écrit que
+dans le projet et valide lui-même ses demandes d'autorisation. Il faut Codex CLI installé et connecté. Un toast prévient
+à la fin, et le résultat s'ajoute à la conversation comme note que Claude ne lit pas.
+
+## Réglages
+
+Dans la ligne du mod de `/config`, ou dans `~/.claude/settings.json` sous `pluginConfigs` :
+
+| Réglage | Défaut | Effet |
+| --- | --- | --- |
+| `reserve` | `0` | Points (%) mis de côté chaque semaine comme cagnotte pour `/budget +N` ; ce qui reste est rendu le dernier jour |
+| `interrompre_tour` | `false` | Arrête le tour en cours dès que le budget du jour est dépassé pendant qu'il tourne |
+
+```json
+{ "pluginConfigs": { "budget-quotidien@claude-budget-quotidien": { "options": { "reserve": 5 } } } }
+```
+
+(Chargé avec `--plugin-dir` ou `CLAUDE_CODE_PLUGIN_DIRS`, la clé est `budget-quotidien@inline`.)
+
+## Tests
+
+```bash
+claude plugin validate .
+claude plugin test .
+```
+
+## Licence
+
+MIT

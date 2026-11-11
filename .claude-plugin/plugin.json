@@ -1,0 +1,24 @@
+{
+  "name": "budget-quotidien",
+  "version": "0.1.0",
+  "description": "Budget quotidien sur la limite hebdomadaire (7 jours) de l'abonnement : bande, alertes, blocage des prompts et commande /budget.",
+  "author": {
+    "name": "CreatibOfficiel"
+  },
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "reserve": {
+      "type": "number",
+      "title": "Réserve de sécurité (%)",
+      "description": "Points de la limite hebdomadaire mis de côté pour la fin de semaine (0 à 50).",
+      "default": 0
+    },
+    "interrompre_tour": {
+      "type": "boolean",
+      "title": "Interrompre le tour en cours",
+      "description": "Arrête le tour en cours dès que le budget du jour est dépassé pendant qu'il tourne.",
+      "default": false
+    }
+  },
+  "license": "MIT"
+}

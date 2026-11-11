@@ -1,0 +1,5 @@
+{
+  "name": "claude-budget-quotidien",
+  "owner": { "name": "CreatibOfficiel" },
+  "plugins": [{ "name": "budget-quotidien", "source": "./" }]
+}
