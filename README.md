@@ -28,7 +28,7 @@ claude plugin install budget-quotidien --marketplace CreatibOfficiel/claude-budg
 Un mod installé depuis le terminal au niveau user est aussi chargé par les sessions de l'onglet Code de Desktop.
 
 Le mod est actif dès la session suivante : une ligne `Aujourd'hui X % / Y % · Semaine Z % · reset …` apparaît
-au-dessus du prompt, et `/budget` affiche le détail.
+au-dessus du prompt, `/budget` affiche le détail et `/budget help` l'aide complète.
 
 ### Pour le modifier depuis un clone local
 
@@ -63,6 +63,7 @@ Ou, pour que le CLI et Desktop le chargent toujours, dans `~/.claude/settings.js
 | Commande | Effet |
 | --- | --- |
 | `/budget` | Détail : baseline, budget du jour, consommé, périodes restantes, réserve |
+| `/budget help` | Aide dans Claude Code : toutes les commandes, le fonctionnement et tes réglages en cours (aussi `/budget aide` ou `/budget ?`) |
 | `/budget +N` | Ajoute N points au budget du jour, pris d'abord dans la réserve, le surplus emprunté sur les jours suivants |
 | `/budget off` / `/budget on` | Désactive / réactive le blocage (l'affichage reste) |
 | `/codex <tâche>` | Confie la tâche à [Codex CLI](https://github.com/openai/codex) en arrière-plan, sans token Claude |

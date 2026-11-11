@@ -165,6 +165,39 @@ async function runCodex($: $, task: string): Promise<void> {
   )
 }
 
+/** Le texte de /budget help : les commandes, le fonctionnement et les réglages en cours. */
+function helpText(reserve: number, canAbort: boolean, isOff: boolean): string {
+  return [
+    'budget-quotidien : aide',
+    '',
+    'Commandes',
+    '  /budget              Détail du jour : baseline, budget, consommé, périodes restantes, réserve',
+    '  /budget help         Cette aide',
+    '  /budget +N           Ajoute N points au budget du jour, pris d’abord dans la réserve,',
+    '                       le surplus emprunté sur les jours suivants',
+    '  /budget off | on     Désactive / réactive le blocage (l’affichage reste)',
+    '  /codex <tâche>       Confie la tâche à Codex en arrière-plan, sans token Claude',
+    '                       (écriture limitée au projet, approbations automatiques)',
+    '  /codex last          Réaffiche le dernier résultat Codex',
+    '  /codex stop          Arrête la tâche Codex en cours',
+    '',
+    'Fonctionnement',
+    '  · La semaine est découpée en périodes de 24 h qui commencent à l’heure du reset',
+    '    (resetsAt de Claude, sinon mardi 21h00 heure de Paris).',
+    '  · Au début de chaque période, le % hebdomadaire consommé devient la baseline.',
+    '  · Budget du jour = (100 − baseline − réserve) / périodes restantes, arrondi au supérieur :',
+    '    un jour peu utilisé augmente le budget des suivants.',
+    '  · Réserve = cagnotte de la semaine pour /budget +N ; ce qui reste est rendu le dernier jour.',
+    '  · Budget atteint : les prompts sont refusés, les commandes /… passent toujours.',
+    '    Toasts à 80 % et 100 %, la ligne au-dessus du prompt passe en rouge à 80 %.',
+    '  · Usage inconnu (pas d’abonnement, pas encore de mesure) : rien n’est bloqué,',
+    '    sauf si la dernière mesure enregistrée de la période dit que le budget est atteint.',
+    '',
+    'Réglages en cours (/config, ou pluginConfigs dans ~/.claude/settings.json)',
+    `  réserve : ${fmt(reserve)} % · interruption des tours : ${canAbort ? 'activée' : 'désactivée'} · blocage : ${isOff ? 'désactivé' : 'actif'}`,
+  ].join('\n')
+}
+
 export const register: Register = (on, options) => {
   const reserve = clampReserve(options.reserve)
   const canAbort = options.interrompre_tour === true
@@ -177,8 +210,8 @@ export const register: Register = (on, options) => {
     try {
       await $.command.register({
         name: 'budget',
-        description: 'Budget quotidien : détail, +N pour dépanner, on/off pour le blocage',
-        argumentHint: '[+N | on | off]',
+        description: 'Budget quotidien : détail, +N pour dépanner, on/off pour le blocage, help pour l’aide',
+        argumentHint: '[help | +N | on | off]',
         immediate: true,
       })
       await $.command.register({
@@ -258,6 +291,10 @@ export const register: Register = (on, options) => {
   on('command.run', { command: 'budget' }, async ($, e) => {
     const arg = e.args.trim().toLowerCase()
     try {
+      if (arg === 'help' || arg === 'aide' || arg === '?') {
+        return { text: helpText(reserve, canAbort, (await loadSettings($)).isOff) }
+      }
+
       if (arg === 'off' || arg === 'on') {
         const isOff = arg === 'off'
         await $.store.set(SETTINGS_KEY, { isOff } satisfies Settings)
@@ -287,7 +324,7 @@ export const register: Register = (on, options) => {
         }
       }
 
-      if (arg !== '') return { text: 'Usage : /budget, /budget +5, /budget off, /budget on' }
+      if (arg !== '') return { text: 'Usage : /budget, /budget help, /budget +5, /budget off, /budget on' }
 
       const c = await refreshFromUsage($, reserve)
       const settings = await loadSettings($)

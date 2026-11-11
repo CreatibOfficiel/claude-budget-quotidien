@@ -309,6 +309,19 @@ describe('budget-quotidien', () => {
     expect((await submit($, 'x')).drop).toBeUndefined()
   })
 
+  test('/budget help : commandes, fonctionnement et réglages en cours', { options: { reserve: 5 } }, async ($, on) => {
+    world(on, week(40))
+    await start($)
+    for (const arg of ['help', 'aide', '?']) {
+      const help = await budgetCmd($, arg)
+      expect(help.text).toContain('/budget +N')
+      expect(help.text).toContain('/codex stop')
+      expect(help.text).toContain('Budget du jour = (100 − baseline − réserve)')
+      expect(help.text).toContain('réserve : 5 %')
+    }
+    expect((await budgetCmd($, 'xyz')).text).toContain('/budget help')
+  })
+
   test('état du store illisible : ignoré, le prompt passe', async ($, on) => {
     world(on, week(40), { state: { v: 99, garbage: true } })
     await start($)
