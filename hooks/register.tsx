@@ -12,6 +12,7 @@ import {
   fromStored,
   frenchHour,
   frenchWhen,
+  isLow,
   isStored,
   parseReset,
   sevenDay,
@@ -39,9 +40,10 @@ async function loadSettings($: $): Promise<Settings> {
 function toView(c: Computed, now: number, settings: Settings): BudgetView {
   return {
     status: 'ok',
-    used: c.used,
-    budget: c.budget,
+    available: c.available,
+    cap: c.cap,
     week: c.week,
+    isLow: isLow(c) || c.isOver,
     resetLabel: frenchWhen(c.stored.resetMs),
     hoursLeft: Math.max(0, Math.round((c.stored.resetMs - now) / HOUR)),
     isOff: settings.isOff,
@@ -79,16 +81,16 @@ async function refresh(
   if (c.isMoved && c.movedFrom !== undefined) {
     const weekend = c.skipsWeekend ? ', week-end hors budget' : ''
     $.ui.toast(
-      `Reset hebdo déplacé : ${frenchWhen(c.movedFrom)} → ${frenchWhen(c.stored.resetMs)}. Budget recalculé : ${c.budget} % aujourd’hui${weekend}.`,
+      `Reset hebdo déplacé : ${frenchWhen(c.movedFrom)} → ${frenchWhen(c.stored.resetMs)}. Plafond recalculé : ${fmt(c.cap)} % d’ici ${frenchWhen(nextUnlock(c))}${weekend}.`,
       { timeoutMs: 8_000 },
     )
   }
 
   const top = c.isWeekend ? 0 : Math.max(0, ...toasts)
   if (top === 100) {
-    $.ui.toast(`Budget du jour atteint : ${fmt(c.used)} % / ${c.budget} %. Déblocage ${frenchWhen(nextUnlock(c))}.`)
+    $.ui.toast(`Plafond du jour atteint : semaine ${fmt(c.week)} % / ${fmt(c.cap)} %. Déblocage ${frenchWhen(nextUnlock(c))}.`)
   } else if (top === 80) {
-    $.ui.toast(`80 % du budget du jour : ${fmt(c.used)} % / ${c.budget} %.`)
+    $.ui.toast(`Plus que ${fmt(c.available)} % dispo aujourd’hui (semaine ${fmt(c.week)} % / plafond ${fmt(c.cap)} %).`)
   }
   return c
 }
@@ -182,9 +184,9 @@ function helpText(reserve: number, canAbort: boolean, isOff: boolean, skipWeeken
     'budget-quotidien : aide',
     '',
     'Commandes',
-    '  /budget              Détail du jour : baseline, budget, consommé, périodes restantes, réserve',
+    '  /budget              Détail : plafond du jour, disponible, jour compté, réserve',
     '  /budget help         Cette aide',
-    '  /budget +N           Ajoute N points au budget du jour, pris d’abord dans la réserve,',
+    '  /budget +N           Monte le plafond du jour de N points, pris d’abord dans la réserve,',
     '                       le surplus emprunté sur les jours suivants',
     '  /budget off | on     Désactive / réactive le blocage (l’affichage reste)',
     '  /codex <tâche>       Confie la tâche à Codex en arrière-plan, sans token Claude',
@@ -193,21 +195,21 @@ function helpText(reserve: number, canAbort: boolean, isOff: boolean, skipWeeken
     '  /codex stop          Arrête la tâche Codex en cours',
     '',
     'Fonctionnement',
-    '  · La semaine est découpée en périodes de 24 h qui commencent à l’heure du reset',
-    '    (resetsAt de Claude ; sinon le dernier reset connu reporté d’une semaine ;',
-    '    à défaut mardi 21h00 heure de Paris).',
-    '  · Reset déplacé (resetsAt change sans nouvelle semaine) : le mod le suit tout seul,',
-    '    garde la consommation du jour et recalcule le budget sur la nouvelle date.',
-    '  · Reset le dimanche soir : le week-end est hors budget. Le budget se répartit sur',
-    '    les jours ouvrés restants ; samedi et dimanche, tout ce qui reste est disponible.',
-    '  · Au début de chaque période, le % hebdomadaire consommé devient la baseline.',
-    '  · Budget du jour = (100 − baseline − réserve) / périodes restantes, arrondi au supérieur :',
-    '    un jour peu utilisé augmente le budget des suivants.',
-    '  · Réserve = cagnotte de la semaine pour /budget +N ; ce qui reste est rendu le dernier jour.',
-    '  · Budget atteint : les prompts sont refusés, les commandes /… passent toujours.',
-    '    Toasts à 80 % et 100 %, la ligne au-dessus du prompt passe en rouge à 80 %.',
+    '  · Rythme linéaire : chaque jour compté ajoute (100 − réserve) / jours comptés au plafond.',
+    '    Fin du 3e jour sur 5 : 60 % de la semaine au plus. Ce qui n’est pas utilisé un jour',
+    '    reste disponible les jours suivants.',
+    '  · Le calcul ne dépend que du % de la semaine et de la date : plusieurs PC sur le même',
+    '    compte voient le même plafond et le même disponible. /budget +N reste propre au PC.',
+    '  · Les jours commencent à l’heure du reset (resetsAt de Claude ; sinon le dernier reset',
+    '    connu reporté d’une semaine ; à défaut mardi 21h00 heure de Paris).',
+    '  · Reset déplacé (resetsAt change sans nouvelle semaine) : le mod le suit tout seul.',
+    '  · Reset le dimanche soir : seuls les 5 jours ouvrés comptent ; samedi et dimanche,',
+    '    tout ce qui reste est disponible.',
+    '  · Le dernier jour compté, plus de plafond : la réserve est rendue.',
+    '  · Plafond atteint : les prompts sont refusés, les commandes /… passent toujours.',
+    '    Toasts quand il reste moins de 20 % d’une part de jour et au plafond.',
     '  · Usage inconnu (pas d’abonnement, pas encore de mesure) : rien n’est bloqué,',
-    '    sauf si la dernière mesure enregistrée de la période dit que le budget est atteint.',
+    '    sauf si la dernière mesure enregistrée de la période dit que le plafond est atteint.',
     '',
     'Réglages en cours (/config, ou pluginConfigs dans ~/.claude/settings.json)',
     `  réserve : ${fmt(reserve)} % · interruption des tours : ${canAbort ? 'activée' : 'désactivée'} · blocage : ${isOff ? 'désactivé' : 'actif'}`,
@@ -262,7 +264,7 @@ export const register: Register = (on, options) => {
         if (!settings.isOff) {
           abortedTurn = runningTurn
           await $.turn.abort({ turnId: runningTurn })
-          $.ui.toast(`Tour interrompu : budget du jour dépassé (${fmt(c.used)} % / ${c.budget} %).`)
+          $.ui.toast(`Tour interrompu : plafond du jour atteint (semaine ${fmt(c.week)} % / ${fmt(c.cap)} %).`)
         }
       }
     } catch {
@@ -295,8 +297,8 @@ export const register: Register = (on, options) => {
         const hours = Math.max(1, Math.round((unlock - now) / HOUR))
         const pot = c.potAvailable > 0 ? ` (réserve dispo : ${fmt(c.potAvailable)} %)` : ''
         reason =
-          `Budget du jour atteint : ${fmt(c.used)} % consommés sur ${c.budget} % autorisés aujourd'hui ` +
-          `(semaine ${fmt(c.week)} %${fresh ? '' : ', dernière mesure connue'}). La prochaine période débloque ${frenchWhen(unlock)} ` +
+          `Plafond du jour atteint : semaine à ${fmt(c.week)} % pour ${fmt(c.cap)} % autorisés d’ici ${frenchWhen(unlock)}` +
+          `${fresh ? '' : ' (dernière mesure connue)'}. La prochaine période débloque ${fmt(c.dailyShare)} % de plus ${frenchWhen(unlock)} ` +
           `(dans ~${hours} h, à ${frenchHour(unlock)}). /budget +N pour dépanner${pot}, /budget off pour lever le blocage, ` +
           `ou /codex <tâche> pour la confier à Codex.`
       }
@@ -329,6 +331,7 @@ export const register: Register = (on, options) => {
         const fromPot = Math.min(add, c.potAvailable)
         const borrowed = add - fromPot
         const stored = { ...c.stored, bonus: c.stored.bonus + add }
+        // Ce qui est emprunté au-delà de la cagnotte n'est pas rendu les jours suivants.
         // Le dépannage peut faire repasser sous les seuils : on autorise de nouveaux toasts.
         stored.toasted = []
         await $.store.set(STATE_KEY, stored)
@@ -338,7 +341,7 @@ export const register: Register = (on, options) => {
           borrowed > 0 ? `${fmt(borrowed)} emprunté(s) sur les jours suivants` : '',
         ].filter(Boolean)
         return {
-          text: `+${fmt(add)} point(s) au budget du jour : ${after ? after.budget : c.budget + add} % aujourd’hui. ${parts.join(', ')}.`,
+          text: `+${fmt(add)} point(s) : plafond du jour ${fmt(after ? after.cap : c.cap + add)} %, ${fmt(after ? after.available : c.available + add)} % dispo aujourd’hui. ${parts.join(', ')}.`,
         }
       }
 
@@ -348,23 +351,22 @@ export const register: Register = (on, options) => {
       const settings = await loadSettings($)
       if (!c) {
         const s = await loadStored($)
-        const last = s ? `\nDernière mesure connue : semaine ${fmt(s.lastPercent)} %, baseline ${fmt(s.baseline)} %.` : ''
+        const last = s ? `\nDernière mesure connue : semaine ${fmt(s.lastPercent)} %.` : ''
         return { text: `Budget quotidien : usage inconnu (pas encore de rateLimits dans cette session).${last}` }
       }
+      const dayLine = c.isWeekend
+        ? '  Week-end : hors budget, tout ce qui reste de la semaine est disponible'
+        : `  ${c.skipsWeekend ? 'Jour ouvré' : 'Jour'} ${c.dayIndex} sur ${c.dayCount}${c.skipsWeekend ? ' · week-end hors budget' : ''}` +
+          `${c.isLastPeriod ? ' · dernier jour compté, plus de plafond' : ` · ${fmt(c.dailyShare)} % par jour`}`
       const lines = [
         'Budget quotidien',
         `  Période en cours : depuis ${frenchWhen(c.stored.periodStart)}, jusqu’à ${frenchWhen(nextUnlock(c))}`,
-        `  Baseline (début de période) : ${fmt(c.stored.baseline)} %`,
         `  Semaine : ${fmt(c.week)} % · reset ${frenchWhen(c.stored.resetMs)}`,
-        `  Budget du jour : ${c.budget} %${c.stored.bonus ? ` (dont +${fmt(c.stored.bonus)} de dépannage)` : ''}`,
-        `  Consommé aujourd’hui : ${fmt(c.used)} %`,
-        c.isWeekend
-          ? '  Week-end : hors budget, tout ce qui reste de la semaine est disponible'
-          : c.skipsWeekend
-            ? `  Jours ouvrés restants (dont aujourd’hui) : ${c.workRemaining} · week-end hors budget`
-            : `  Périodes restantes (dont aujourd’hui) : ${c.remaining}`,
+        `  Plafond d’ici ${frenchWhen(nextUnlock(c))} : ${fmt(c.cap)} %${c.stored.bonus ? ` (dont +${fmt(c.stored.bonus)} de dépannage)` : ''}`,
+        `  Disponible aujourd’hui : ${fmt(c.available)} %`,
+        dayLine,
         c.isLastPeriod
-          ? `  Réserve : ${fmt(reserve)} % (dernier jour : ce qui restait est inclus dans le budget)`
+          ? `  Réserve : ${fmt(reserve)} % (rendue : plus de plafond)`
           : `  Réserve : ${fmt(reserve)} % (reste ${fmt(c.potAvailable)} % cette semaine)`,
         `  Blocage : ${settings.isOff ? 'désactivé' : 'actif'}${canAbort ? ' · interruption des tours activée' : ''}`,
       ]
@@ -410,7 +412,7 @@ export const register: Register = (on, options) => {
     if (e.props.hasSurvey) return next(e)
     const v = await read($, view)
     const { Box, Text } = $.ui.resolve(e)
-    if (v.status !== 'ok') {
+    if (v.status !== 'ok' || typeof v.cap !== 'number') {
       return (
         <Box>
           <Text dimColor>Budget : usage inconnu (en attente d’une mesure)</Text>
@@ -427,11 +429,11 @@ export const register: Register = (on, options) => {
         </Box>
       )
     }
-    const isHot = v.budget <= 0 || v.used >= v.budget * 0.8
+    const isHot = v.isLow === true
     return (
       <Box>
         <Text color={isHot ? 'error' : undefined} dimColor={!isHot}>
-          Aujourd'hui {fmt(v.used)} % / {v.budget} % · Semaine {fmt(v.week)} % · reset {v.resetLabel} (dans {v.hoursLeft} h){off}
+          {`Dispo aujourd'hui ${fmt(v.available)} % · Semaine ${fmt(v.week)} % / plafond ${fmt(v.cap)} % · reset ${v.resetLabel} (dans ${v.hoursLeft} h)${off}`}
         </Text>
       </Box>
     )

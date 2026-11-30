@@ -27,7 +27,7 @@ claude plugin install budget-quotidien --marketplace CreatibOfficiel/claude-budg
 **Plugins**, **Add marketplace** avec `CreatibOfficiel/claude-budget-quotidien`, puis **Add plugin**.
 Un mod installé depuis le terminal au niveau user est aussi chargé par les sessions de l'onglet Code de Desktop.
 
-Le mod est actif dès la session suivante : une ligne `Aujourd'hui X % / Y % · Semaine Z % · reset …` apparaît
+Le mod est actif dès la session suivante : une ligne `Dispo aujourd'hui X % · Semaine Y % / plafond Z % · reset …` apparaît
 au-dessus du prompt, `/budget` affiche le détail et `/budget help` l'aide complète.
 
 ### Pour le modifier depuis un clone local
@@ -45,31 +45,34 @@ Ou, pour que le CLI et Desktop le chargent toujours, dans `~/.claude/settings.js
 
 ## Fonctionnement
 
-- Chaque période de 24 h commence à l'heure du reset hebdomadaire. Le mod lit l'heure exacte (`resetsAt`) renvoyée
-  par Claude ; si elle manque, le dernier reset connu ; à défaut, le prochain **mardi 21h00, heure de Paris**.
-- Au début de chaque période, le pourcentage hebdomadaire consommé est enregistré comme *baseline*.
-- Budget du jour = (100 − baseline − réserve) / périodes restantes, arrondi au supérieur. Un jour peu utilisé
-  augmente donc automatiquement le budget des jours suivants.
-- Consommation du jour = pourcentage actuel − baseline. Si le pourcentage baisse ou si l'ancien reset est passé,
-  c'est une nouvelle semaine : tout repart à zéro.
+- **Rythme linéaire** : chaque jour compté ajoute sa part de la semaine, (100 − réserve) / jours comptés, à un
+  plafond cumulé. Avec 5 jours ouvrés, le plafond est de 20 % le lundi soir, 40 % le mardi soir, 60 % le mercredi
+  soir… Ce qui n'est pas utilisé un jour reste disponible les jours suivants.
+- **Plusieurs PC sur le même compte** : Claude ne donne que le % de la semaine à l'instant, sans historique. Le
+  plafond ne dépend donc que de ce % et de la date, jamais d'un point de départ mesuré sur le PC : ton ordi perso
+  et ton ordi pro voient le même plafond et le même disponible, même si tu changes de machine dans la journée.
+  Seul le dépannage `/budget +N` reste propre au PC.
+- Les jours commencent à l'heure du reset hebdomadaire. Le mod lit l'heure exacte (`resetsAt`) renvoyée par Claude ;
+  si elle manque, le dernier reset connu, reporté de semaine en semaine ; à défaut, le prochain **mardi 21h00, heure
+  de Paris**.
 - **Reset déplacé** : si `resetsAt` change en cours de semaine sans remise à zéro de l'usage, le mod le suit tout seul
-  (toast « Reset hebdo déplacé »), garde la consommation du jour et recalcule le budget sur la nouvelle date. Sans
-  `resetsAt`, il reprend le dernier reset connu, reporté de semaine en semaine.
-- **Week-end hors budget** : quand le reset tombe le dimanche soir, le budget se répartit sur les jours ouvrés restants
-  (lundi à vendredi) ; samedi et dimanche ne sont pas plafonnés, tout ce qui reste de la semaine est disponible.
-- Une fois le budget atteint, les prompts sont refusés avec le budget, la consommation et l'heure de déblocage.
-  Les commandes `/…` passent toujours. En début de session, sans mesure fraîche, le blocage s'appuie sur la dernière
-  mesure enregistrée pour la période en cours. Si le mod plante, le prompt passe.
-- Toasts à 80 % et 100 % du budget du jour ; la ligne au-dessus du prompt passe en rouge à 80 %.
-- L'état est gardé dans le stockage du mod, partagé entre le CLI et Desktop.
+  (toast « Reset hebdo déplacé ») et recalcule le plafond sur la nouvelle date. Si le pourcentage baisse ou si
+  l'ancien reset est passé, c'est une nouvelle semaine.
+- **Week-end hors budget** : quand le reset tombe le dimanche soir, seuls les 5 jours ouvrés comptent ; samedi et
+  dimanche ne sont pas plafonnés. Le dernier jour compté, plus de plafond non plus : la réserve est rendue.
+- Une fois le plafond atteint, les prompts sont refusés avec le plafond et l'heure de déblocage. Les commandes `/…`
+  passent toujours. En début de session, sans mesure fraîche, le blocage s'appuie sur la dernière mesure enregistrée
+  pour la période en cours. Si le mod plante, le prompt passe.
+- Toast quand il reste moins de 20 % d'une part de jour, puis au plafond ; la ligne au-dessus du prompt passe en
+  rouge.
 
 ## Commandes
 
 | Commande | Effet |
 | --- | --- |
-| `/budget` | Détail : baseline, budget du jour, consommé, périodes restantes, réserve |
+| `/budget` | Détail : plafond du jour, disponible, jour compté, réserve |
 | `/budget help` | Aide dans Claude Code : toutes les commandes, le fonctionnement et tes réglages en cours (aussi `/budget aide` ou `/budget ?`) |
-| `/budget +N` | Ajoute N points au budget du jour, pris d'abord dans la réserve, le surplus emprunté sur les jours suivants |
+| `/budget +N` | Monte le plafond du jour de N points, pris d'abord dans la réserve, le surplus emprunté sur les jours suivants |
 | `/budget off` / `/budget on` | Désactive / réactive le blocage (l'affichage reste) |
 | `/codex <tâche>` | Confie la tâche à [Codex CLI](https://github.com/openai/codex) en arrière-plan, sans token Claude |
 | `/codex last` / `/codex stop` | Réaffiche le dernier résultat Codex / arrête la tâche en cours |

@@ -1,7 +1,7 @@
 {
   "name": "budget-quotidien",
-  "version": "0.2.0",
-  "description": "Budget quotidien sur la limite hebdomadaire de l'abonnement : bande, alertes, blocage des prompts et commande /budget. Week-end hors budget si le reset tombe le dimanche soir, suit tout seul un reset déplacé.",
+  "version": "0.3.0",
+  "description": "Budget quotidien sur la limite hebdomadaire de l'abonnement, au rythme linéaire (le même sur tous tes PC) : bande, alertes, blocage des prompts et commande /budget. Week-end hors budget si le reset tombe le dimanche soir.",
   "author": {
     "name": "CreatibOfficiel"
   },
