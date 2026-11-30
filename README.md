@@ -46,12 +46,17 @@ Ou, pour que le CLI et Desktop le chargent toujours, dans `~/.claude/settings.js
 ## Fonctionnement
 
 - Chaque période de 24 h commence à l'heure du reset hebdomadaire. Le mod lit l'heure exacte (`resetsAt`) renvoyée
-  par Claude ; si elle manque, il prend le prochain **mardi 21h00, heure de Paris**.
+  par Claude ; si elle manque, le dernier reset connu ; à défaut, le prochain **mardi 21h00, heure de Paris**.
 - Au début de chaque période, le pourcentage hebdomadaire consommé est enregistré comme *baseline*.
 - Budget du jour = (100 − baseline − réserve) / périodes restantes, arrondi au supérieur. Un jour peu utilisé
   augmente donc automatiquement le budget des jours suivants.
-- Consommation du jour = pourcentage actuel − baseline. Si le pourcentage baisse ou si `resetsAt` change,
+- Consommation du jour = pourcentage actuel − baseline. Si le pourcentage baisse ou si l'ancien reset est passé,
   c'est une nouvelle semaine : tout repart à zéro.
+- **Reset déplacé** : si `resetsAt` change en cours de semaine sans remise à zéro de l'usage, le mod le suit tout seul
+  (toast « Reset hebdo déplacé »), garde la consommation du jour et recalcule le budget sur la nouvelle date. Sans
+  `resetsAt`, il reprend le dernier reset connu, reporté de semaine en semaine.
+- **Week-end hors budget** : quand le reset tombe le dimanche soir, le budget se répartit sur les jours ouvrés restants
+  (lundi à vendredi) ; samedi et dimanche ne sont pas plafonnés, tout ce qui reste de la semaine est disponible.
 - Une fois le budget atteint, les prompts sont refusés avec le budget, la consommation et l'heure de déblocage.
   Les commandes `/…` passent toujours. En début de session, sans mesure fraîche, le blocage s'appuie sur la dernière
   mesure enregistrée pour la période en cours. Si le mod plante, le prompt passe.
@@ -81,6 +86,7 @@ Dans la ligne du mod de `/config`, ou dans `~/.claude/settings.json` sous `plugi
 | --- | --- | --- |
 | `reserve` | `0` | Points (%) mis de côté chaque semaine comme cagnotte pour `/budget +N` ; ce qui reste est rendu le dernier jour |
 | `interrompre_tour` | `false` | Arrête le tour en cours dès que le budget du jour est dépassé pendant qu'il tourne |
+| `exclure_weekend` | `true` | Quand le reset tombe le dimanche soir, budget réparti sur les jours ouvrés, week-end non plafonné |
 
 ```json
 { "pluginConfigs": { "budget-quotidien@claude-budget-quotidien": { "options": { "reserve": 5 } } } }

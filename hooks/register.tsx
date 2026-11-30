@@ -45,6 +45,7 @@ function toView(c: Computed, now: number, settings: Settings): BudgetView {
     resetLabel: frenchWhen(c.stored.resetMs),
     hoursLeft: Math.max(0, Math.round((c.stored.resetMs - now) / HOUR)),
     isOff: settings.isOff,
+    isWeekend: c.isWeekend,
   }
 }
 
@@ -61,19 +62,29 @@ async function refresh(
   $: $,
   rateLimits: readonly SessionRateLimit[] | undefined,
   reserve: number,
+  skipWeekend: boolean,
 ): Promise<Computed | undefined> {
   const w = sevenDay(rateLimits)
   if (!w) return undefined
   const now = await $.clock.now()
   const [previous, settings] = await Promise.all([loadStored($), loadSettings($)])
-  const c = compute({ now, percent: w.percentUsed, resetMs: parseReset(w.resetsAt, now), previous, reserve })
+  const resetMs = parseReset(w.resetsAt, now, previous?.resetMs)
+  const c = compute({ now, percent: w.percentUsed, resetMs, previous, reserve, skipWeekend })
 
   const toasts = dueToasts(c)
   if (toasts.length > 0) c.stored.toasted = [...c.stored.toasted, ...toasts]
   await $.store.set(STATE_KEY, c.stored)
   await update($, view, () => toView(c, now, settings))
 
-  const top = Math.max(0, ...toasts)
+  if (c.isMoved && c.movedFrom !== undefined) {
+    const weekend = c.skipsWeekend ? ', week-end hors budget' : ''
+    $.ui.toast(
+      `Reset hebdo déplacé : ${frenchWhen(c.movedFrom)} → ${frenchWhen(c.stored.resetMs)}. Budget recalculé : ${c.budget} % aujourd’hui${weekend}.`,
+      { timeoutMs: 8_000 },
+    )
+  }
+
+  const top = c.isWeekend ? 0 : Math.max(0, ...toasts)
   if (top === 100) {
     $.ui.toast(`Budget du jour atteint : ${fmt(c.used)} % / ${c.budget} %. Déblocage ${frenchWhen(nextUnlock(c))}.`)
   } else if (top === 80) {
@@ -82,9 +93,9 @@ async function refresh(
   return c
 }
 
-async function refreshFromUsage($: $, reserve: number): Promise<Computed | undefined> {
+async function refreshFromUsage($: $, reserve: number, skipWeekend: boolean): Promise<Computed | undefined> {
   const usage = await $.session.usage()
-  return refresh($, usage.rateLimits, reserve)
+  return refresh($, usage.rateLimits, reserve, skipWeekend)
 }
 
 // ---------- /codex : déléguer une tâche à Codex, sans token Claude ----------
@@ -166,7 +177,7 @@ async function runCodex($: $, task: string): Promise<void> {
 }
 
 /** Le texte de /budget help : les commandes, le fonctionnement et les réglages en cours. */
-function helpText(reserve: number, canAbort: boolean, isOff: boolean): string {
+function helpText(reserve: number, canAbort: boolean, isOff: boolean, skipWeekend: boolean): string {
   return [
     'budget-quotidien : aide',
     '',
@@ -183,7 +194,12 @@ function helpText(reserve: number, canAbort: boolean, isOff: boolean): string {
     '',
     'Fonctionnement',
     '  · La semaine est découpée en périodes de 24 h qui commencent à l’heure du reset',
-    '    (resetsAt de Claude, sinon mardi 21h00 heure de Paris).',
+    '    (resetsAt de Claude ; sinon le dernier reset connu reporté d’une semaine ;',
+    '    à défaut mardi 21h00 heure de Paris).',
+    '  · Reset déplacé (resetsAt change sans nouvelle semaine) : le mod le suit tout seul,',
+    '    garde la consommation du jour et recalcule le budget sur la nouvelle date.',
+    '  · Reset le dimanche soir : le week-end est hors budget. Le budget se répartit sur',
+    '    les jours ouvrés restants ; samedi et dimanche, tout ce qui reste est disponible.',
     '  · Au début de chaque période, le % hebdomadaire consommé devient la baseline.',
     '  · Budget du jour = (100 − baseline − réserve) / périodes restantes, arrondi au supérieur :',
     '    un jour peu utilisé augmente le budget des suivants.',
@@ -195,12 +211,14 @@ function helpText(reserve: number, canAbort: boolean, isOff: boolean): string {
     '',
     'Réglages en cours (/config, ou pluginConfigs dans ~/.claude/settings.json)',
     `  réserve : ${fmt(reserve)} % · interruption des tours : ${canAbort ? 'activée' : 'désactivée'} · blocage : ${isOff ? 'désactivé' : 'actif'}`,
+    `  week-end hors budget (reset le dimanche soir) : ${skipWeekend ? 'oui' : 'non'}`,
   ].join('\n')
 }
 
 export const register: Register = (on, options) => {
   const reserve = clampReserve(options.reserve)
   const canAbort = options.interrompre_tour === true
+  const skipWeekend = options.exclure_weekend !== false
   // Variables de module : perdues à un rechargement, ce qui est sans conséquence ici.
   let runningTurn: string | undefined
   let abortedTurn: string | undefined
@@ -222,12 +240,12 @@ export const register: Register = (on, options) => {
       })
       // Les bornes de 21:00 passent même sans activité : on recalcule régulièrement.
       $.clock.every(REFRESH_MS, () => {
-        refreshFromUsage($, reserve).catch(() => undefined)
+        refreshFromUsage($, reserve, skipWeekend).catch(() => undefined)
       })
-      if (!(await refreshFromUsage($, reserve))) {
+      if (!(await refreshFromUsage($, reserve, skipWeekend))) {
         // Pas encore de rateLimits : la bande montre la dernière mesure de la période, s'il y en a une.
         const now = await $.clock.now()
-        const last = fromStored(now, await loadStored($), reserve)
+        const last = fromStored(now, await loadStored($), reserve, skipWeekend)
         if (last) await update($, view, () => toView(last, now, { isOff: false }))
       }
     } catch {
@@ -238,8 +256,8 @@ export const register: Register = (on, options) => {
 
   on('session.measure', async ($, e, next) => {
     try {
-      const c = await refresh($, e.rateLimits, reserve)
-      if (canAbort && c?.isOver && runningTurn && runningTurn !== abortedTurn) {
+      const c = await refresh($, e.rateLimits, reserve, skipWeekend)
+      if (canAbort && c?.isOver && !c.isWeekend && runningTurn && runningTurn !== abortedTurn) {
         const settings = await loadSettings($)
         if (!settings.isOff) {
           abortedTurn = runningTurn
@@ -268,11 +286,11 @@ export const register: Register = (on, options) => {
     if (e.command !== undefined || e.text.trimStart().startsWith('/')) return next(e)
     let reason: string | undefined
     try {
-      const [fresh, settings] = await Promise.all([refreshFromUsage($, reserve), loadSettings($)])
+      const [fresh, settings] = await Promise.all([refreshFromUsage($, reserve, skipWeekend), loadSettings($)])
       const now = await $.clock.now()
       // Début de session sans rateLimits : on juge d'après la dernière mesure de la période.
-      const c = fresh ?? fromStored(now, await loadStored($), reserve)
-      if (c && c.isOver && !settings.isOff) {
+      const c = fresh ?? fromStored(now, await loadStored($), reserve, skipWeekend)
+      if (c && c.isOver && !c.isWeekend && !settings.isOff) {
         const unlock = nextUnlock(c)
         const hours = Math.max(1, Math.round((unlock - now) / HOUR))
         const pot = c.potAvailable > 0 ? ` (réserve dispo : ${fmt(c.potAvailable)} %)` : ''
@@ -292,13 +310,13 @@ export const register: Register = (on, options) => {
     const arg = e.args.trim().toLowerCase()
     try {
       if (arg === 'help' || arg === 'aide' || arg === '?') {
-        return { text: helpText(reserve, canAbort, (await loadSettings($)).isOff) }
+        return { text: helpText(reserve, canAbort, (await loadSettings($)).isOff, skipWeekend) }
       }
 
       if (arg === 'off' || arg === 'on') {
         const isOff = arg === 'off'
         await $.store.set(SETTINGS_KEY, { isOff } satisfies Settings)
-        await refreshFromUsage($, reserve)
+        await refreshFromUsage($, reserve, skipWeekend)
         await update($, view, v => (v.status === 'ok' ? { ...v, isOff } : v))
         return { text: isOff ? 'Blocage désactivé (l’affichage reste actif).' : 'Blocage réactivé.' }
       }
@@ -306,7 +324,7 @@ export const register: Register = (on, options) => {
       const plus = /^\+\s*(\d+(?:[.,]\d+)?)$/.exec(arg)
       if (plus?.[1]) {
         const add = Number(plus[1].replace(',', '.'))
-        const c = await refreshFromUsage($, reserve)
+        const c = await refreshFromUsage($, reserve, skipWeekend)
         if (!c) return { text: 'Usage inconnu pour l’instant (pas encore de réponse du serveur) : réessaie après un premier échange.' }
         const fromPot = Math.min(add, c.potAvailable)
         const borrowed = add - fromPot
@@ -314,7 +332,7 @@ export const register: Register = (on, options) => {
         // Le dépannage peut faire repasser sous les seuils : on autorise de nouveaux toasts.
         stored.toasted = []
         await $.store.set(STATE_KEY, stored)
-        const after = await refreshFromUsage($, reserve)
+        const after = await refreshFromUsage($, reserve, skipWeekend)
         const parts = [
           fromPot > 0 ? `${fmt(fromPot)} pris dans la réserve (reste ${fmt(c.potAvailable - fromPot)} %)` : '',
           borrowed > 0 ? `${fmt(borrowed)} emprunté(s) sur les jours suivants` : '',
@@ -326,7 +344,7 @@ export const register: Register = (on, options) => {
 
       if (arg !== '') return { text: 'Usage : /budget, /budget help, /budget +5, /budget off, /budget on' }
 
-      const c = await refreshFromUsage($, reserve)
+      const c = await refreshFromUsage($, reserve, skipWeekend)
       const settings = await loadSettings($)
       if (!c) {
         const s = await loadStored($)
@@ -340,7 +358,11 @@ export const register: Register = (on, options) => {
         `  Semaine : ${fmt(c.week)} % · reset ${frenchWhen(c.stored.resetMs)}`,
         `  Budget du jour : ${c.budget} %${c.stored.bonus ? ` (dont +${fmt(c.stored.bonus)} de dépannage)` : ''}`,
         `  Consommé aujourd’hui : ${fmt(c.used)} %`,
-        `  Périodes restantes (dont aujourd’hui) : ${c.remaining}`,
+        c.isWeekend
+          ? '  Week-end : hors budget, tout ce qui reste de la semaine est disponible'
+          : c.skipsWeekend
+            ? `  Jours ouvrés restants (dont aujourd’hui) : ${c.workRemaining} · week-end hors budget`
+            : `  Périodes restantes (dont aujourd’hui) : ${c.remaining}`,
         c.isLastPeriod
           ? `  Réserve : ${fmt(reserve)} % (dernier jour : ce qui restait est inclus dans le budget)`
           : `  Réserve : ${fmt(reserve)} % (reste ${fmt(c.potAvailable)} % cette semaine)`,
@@ -395,8 +417,17 @@ export const register: Register = (on, options) => {
         </Box>
       )
     }
-    const isHot = v.budget <= 0 || v.used >= v.budget * 0.8
     const off = v.isOff ? ' · blocage off' : ''
+    if (v.isWeekend) {
+      return (
+        <Box>
+          <Text dimColor>
+            Week-end (hors budget) · Semaine {fmt(v.week)} % · reset {v.resetLabel} (dans {v.hoursLeft} h)
+          </Text>
+        </Box>
+      )
+    }
+    const isHot = v.budget <= 0 || v.used >= v.budget * 0.8
     return (
       <Box>
         <Text color={isHot ? 'error' : undefined} dimColor={!isHot}>

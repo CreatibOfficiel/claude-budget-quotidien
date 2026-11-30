@@ -42,6 +42,16 @@ export type Computed = {
   isOver: boolean
   isNewWeek: boolean
   isNewPeriod: boolean
+  /** Le reset de la semaine a été déplacé (sans nouvelle semaine) : budget recalculé sur la nouvelle date. */
+  isMoved: boolean
+  /** Ancienne date de reset, quand `isMoved`. */
+  movedFrom?: number
+  /** Le week-end est hors budget cette semaine (reset le dimanche soir). */
+  skipsWeekend: boolean
+  /** La période en cours est un jour de week-end, hors budget. */
+  isWeekend: boolean
+  /** Périodes comptées dans le budget, celle en cours incluse (jours ouvrés si `skipsWeekend`). */
+  workRemaining: number
 }
 
 // ---------- Heure de Paris (sans Intl : règle UE de l'heure d'été) ----------
@@ -103,6 +113,27 @@ export function periodOf(now: number, resetMs: number): { start: number; remaini
   return { start: now, remaining: 7 }
 }
 
+// ---------- Week-end ----------
+
+/** Reset le dimanche soir (dimanche à partir de midi, ou lundi avant 6h), heure de Paris. */
+export function isSundayEveningReset(resetMs: number): boolean {
+  const p = parisParts(resetMs)
+  return (p.weekday === 0 && p.hour >= 12) || (p.weekday === 1 && p.hour < 6)
+}
+
+/** Une période de 24 h est un jour de week-end si son milieu tombe un samedi ou un dimanche à Paris. */
+export function isWeekendPeriod(start: number): boolean {
+  const day = parisParts(start + 12 * HOUR).weekday
+  return day === 0 || day === 6
+}
+
+/** Périodes hors week-end parmi les `remaining` dernières avant le reset (celle en cours incluse). */
+export function workPeriodsLeft(resetMs: number, remaining: number): number {
+  let n = 0
+  for (let k = 1; k <= remaining; k++) if (!isWeekendPeriod(boundary(resetMs, k))) n++
+  return n
+}
+
 // ---------- Calcul du budget ----------
 
 export function clampReserve(reserve: unknown): number {
@@ -119,11 +150,24 @@ export function sevenDay(
   return w
 }
 
-export function parseReset(resetsAt: string | undefined, now: number): number {
+/** Avance `ms` de semaine en semaine (même heure murale de Paris) jusqu'à dépasser `now`. */
+export function rollForward(ms: number, now: number): number {
+  let next = ms
+  for (let i = 0; i < 520 && next <= now; i++) next = boundary(next, -7)
+  return next > now ? next : nextTuesday21Paris(now)
+}
+
+/**
+ * Le reset hebdomadaire : `resetsAt` de Claude quand il est là ; sinon le dernier
+ * reset connu, reporté à la semaine suivante s'il est passé (le mod garde ainsi le
+ * jour appris, même s'il a changé) ; à défaut, le prochain mardi 21h de Paris.
+ */
+export function parseReset(resetsAt: string | undefined, now: number, knownResetMs?: number): number {
   if (resetsAt) {
     const ms = Date.parse(resetsAt)
     if (Number.isFinite(ms) && ms > now) return ms
   }
+  if (typeof knownResetMs === 'number' && Number.isFinite(knownResetMs)) return rollForward(knownResetMs, now)
   return nextTuesday21Paris(now)
 }
 
@@ -142,8 +186,10 @@ export function isStored(x: unknown): x is Stored {
 
 /**
  * Recalcule l'état à partir du percentUsed hebdomadaire courant.
- * Nouvelle semaine : resetsAt a changé, ou percentUsed a baissé sous la baseline.
- * Nouvelle période : on a franchi une borne de 21:00 depuis la dernière fois.
+ * Nouvelle semaine : l'ancien reset est passé, ou percentUsed a baissé sous la baseline.
+ * Reset déplacé : resetsAt a changé sans nouvelle semaine. On garde la baseline, le
+ * dépannage et la cagnotte, et on recalcule les périodes sur la nouvelle date.
+ * Nouvelle période : on a franchi une borne de l'heure du reset depuis la dernière fois.
  */
 export function compute(input: {
   now: number
@@ -151,15 +197,18 @@ export function compute(input: {
   resetMs: number
   previous: Stored | undefined
   reserve: number
+  /** Week-end hors budget quand le reset tombe le dimanche soir (vrai par défaut). */
+  skipWeekend?: boolean
 }): Computed {
   const { now, percent, resetMs, reserve } = input
   const prev = input.previous
   const { start, remaining } = periodOf(now, resetMs)
 
-  const isNewWeek =
-    prev !== undefined &&
-    (Math.abs(prev.resetMs - resetMs) > RESET_JITTER || percent < prev.baseline - DROP_TOLERANCE)
-  const isNewPeriod = prev === undefined || isNewWeek || prev.periodStart !== start
+  const hasDropped = prev !== undefined && percent < prev.baseline - DROP_TOLERANCE
+  const hasPassed = prev !== undefined && now >= prev.resetMs
+  const isNewWeek = hasDropped || hasPassed
+  const isMoved = prev !== undefined && !isNewWeek && Math.abs(prev.resetMs - resetMs) > RESET_JITTER
+  const isNewPeriod = prev === undefined || isNewWeek || (!isMoved && prev.periodStart !== start)
 
   // Ce que les dépannages des jours précédents ont pris dans la cagnotte cette semaine.
   const potUsedBefore =
@@ -167,13 +216,19 @@ export function compute(input: {
 
   const stored: Stored = isNewPeriod
     ? { v: 1, resetMs, periodStart: start, baseline: percent, bonus: 0, potUsedBefore, toasted: [], lastPercent: percent, lastSeen: now }
-    : { ...prev, resetMs, potUsedBefore, lastPercent: percent, lastSeen: now }
+    : { ...prev, resetMs, periodStart: start, potUsedBefore, lastPercent: percent, lastSeen: now }
 
-  // Le dernier jour, ce qui reste de la cagnotte est rendu : rien n'est perdu au reset.
-  const isLastPeriod = remaining === 1
+  // Reset le dimanche soir : le budget se répartit sur les jours ouvrés, le week-end
+  // garde tout ce qui reste de la semaine (pas de plafond du jour).
+  const skipsWeekend = input.skipWeekend !== false && isSundayEveningReset(resetMs)
+  const isWeekend = skipsWeekend && isWeekendPeriod(start)
+  const workRemaining = isWeekend ? 1 : skipsWeekend ? Math.max(1, workPeriodsLeft(resetMs, remaining)) : remaining
+
+  // Le dernier jour compté, ce qui reste de la cagnotte est rendu : rien n'est perdu au reset.
+  const isLastPeriod = workRemaining === 1
   const potHeld = isLastPeriod ? 0 : Math.max(0, reserve - potUsedBefore)
   const used = round1(Math.max(0, percent - stored.baseline))
-  const base = Math.ceil(Math.max(0, 100 - stored.baseline - potHeld) / remaining)
+  const base = Math.ceil(Math.max(0, 100 - stored.baseline - potHeld) / workRemaining)
   const budget = Math.max(0, base + stored.bonus)
   const potAvailable = isLastPeriod ? 0 : Math.max(0, potHeld - stored.bonus)
 
@@ -188,6 +243,11 @@ export function compute(input: {
     isOver: used >= budget,
     isNewWeek,
     isNewPeriod,
+    isMoved,
+    movedFrom: isMoved ? prev?.resetMs : undefined,
+    skipsWeekend,
+    isWeekend,
+    workRemaining,
   }
 }
 
@@ -225,8 +285,8 @@ export function fmt(n: number): string {
  * enregistrée, si elle date de la période et de la semaine en cours. Dans une
  * même semaine percentUsed ne fait que monter, donc un « dépassé » reste vrai.
  */
-export function fromStored(now: number, s: Stored | undefined, reserve: number): Computed | undefined {
+export function fromStored(now: number, s: Stored | undefined, reserve: number, skipWeekend = true): Computed | undefined {
   if (!s || s.resetMs <= now) return undefined
   if (periodOf(now, s.resetMs).start !== s.periodStart) return undefined
-  return compute({ now, percent: s.lastPercent, resetMs: s.resetMs, previous: s, reserve })
+  return compute({ now, percent: s.lastPercent, resetMs: s.resetMs, previous: s, reserve, skipWeekend })
 }

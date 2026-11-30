@@ -8,6 +8,8 @@ export type BudgetView =
       resetLabel: string
       hoursLeft: number
       isOff: boolean
+      /** Absent dans un état écrit par une version antérieure. */
+      isWeekend?: boolean
     }
 
 declare module 'claude-code' {

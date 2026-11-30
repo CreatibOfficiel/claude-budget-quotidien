@@ -1,7 +1,7 @@
 {
   "name": "budget-quotidien",
-  "version": "0.1.0",
-  "description": "Budget quotidien sur la limite hebdomadaire (7 jours) de l'abonnement : bande, alertes, blocage des prompts et commande /budget.",
+  "version": "0.2.0",
+  "description": "Budget quotidien sur la limite hebdomadaire de l'abonnement : bande, alertes, blocage des prompts et commande /budget. Week-end hors budget si le reset tombe le dimanche soir, suit tout seul un reset déplacé.",
   "author": {
     "name": "CreatibOfficiel"
   },
@@ -18,6 +18,12 @@
       "title": "Interrompre le tour en cours",
       "description": "Arrête le tour en cours dès que le budget du jour est dépassé pendant qu'il tourne.",
       "default": false
+    },
+    "exclure_weekend": {
+      "type": "boolean",
+      "title": "Week-end hors budget",
+      "description": "Quand le reset hebdo tombe le dimanche soir, répartit le budget sur les jours ouvrés seulement ; samedi et dimanche ne sont pas plafonnés.",
+      "default": true
     }
   },
   "license": "MIT"

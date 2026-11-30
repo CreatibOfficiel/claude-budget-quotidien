@@ -181,8 +181,8 @@ describe('budget-quotidien', () => {
     expect((await submit($, 'x')).drop).toBeUndefined()
   })
 
-  test('nouvelle semaine : resetsAt change ou percentUsed baisse, tout repart à zéro', async ($, on) => {
-    const { w } = world(on, week(40))
+  test('nouvelle semaine : percentUsed baisse ou l’ancien reset est passé, tout repart à zéro', async ($, on) => {
+    const { w, clock } = world(on, week(40))
     await start($)
     w.limits = week(55)
     await measure($, w)
@@ -194,13 +194,100 @@ describe('budget-quotidien', () => {
     expect((await budgetCmd($)).text).toContain('Baseline (début de période) : 1 %')
     expect((await submit($, 'x')).drop).toBeUndefined()
 
-    // resetsAt change : nouvelle semaine, 7 périodes jusqu'au mardi suivant.
+    // L'ancien reset (mardi 17) est passé : nouvelle semaine, jusqu'au mardi 24.
+    await clock.advance(7 * DAY) // mercredi 18 nov., 22:00 Paris
     w.limits = week(2, NEXT_RESET)
     await measure($, w)
+    // Le rafraîchissement toutes les 5 min a déjà basculé la semaine au passage du reset,
+    // avec l'usage de ce moment-là (1 %), même sans resetsAt frais.
     const detail = await budgetCmd($)
-    expect(detail.text).toContain('Baseline (début de période) : 2 %')
+    expect(detail.text).toContain('Baseline (début de période) : 1 %')
+    expect(detail.text).toContain('reset mardi 21h')
+    expect(detail.text).toContain('Périodes restantes (dont aujourd’hui) : 6')
+    expect(detail.text).toContain('Budget du jour : 17 %') // ceil(99 / 6)
+  })
+
+  // Reset le dimanche 29 nov. 2026, 21:00 à Paris = 20:00 UTC.
+  const SUNDAY_RESET = '2026-11-29T20:00:00.000Z'
+
+  test('reset le dimanche soir : budget réparti sur les 5 jours ouvrés', async ($, on) => {
+    // Lundi 23 nov., 10:00 à Paris.
+    world(on, week(10, SUNDAY_RESET), {}, Date.UTC(2026, 10, 23, 9, 0))
+    await start($)
+    const detail = await budgetCmd($)
+    expect(detail.text).toContain('Jours ouvrés restants (dont aujourd’hui) : 5 · week-end hors budget')
+    expect(detail.text).toContain('Budget du jour : 18 %') // ceil(90 / 5)
+    expect(detail.text).toContain('reset dimanche 21h')
+  })
+
+  test('reset le dimanche soir : le vendredi est le dernier jour compté', async ($, on) => {
+    world(on, week(70, SUNDAY_RESET), {}, Date.UTC(2026, 10, 27, 9, 0))
+    await start($)
+    const detail = await budgetCmd($)
+    expect(detail.text).toContain('Jours ouvrés restants (dont aujourd’hui) : 1')
+    expect(detail.text).toContain('Budget du jour : 30 %')
+  })
+
+  test('reset le dimanche soir : le week-end n’est pas plafonné', async ($, on) => {
+    // Samedi 28 nov., 15:00 à Paris.
+    const { w } = world(on, week(80, SUNDAY_RESET), {}, Date.UTC(2026, 10, 28, 14, 0))
+    await start($)
+    w.limits = week(99, SUNDAY_RESET)
+    await measure($, w)
+    expect((await submit($, 'x')).drop).toBeUndefined()
+    expect(w.toasts).toEqual([])
+    expect((await budgetCmd($)).text).toContain('Week-end : hors budget')
+    const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+    expect((await ui.find({ type: 'Text', text: /Week-end/ }))?.text).toBe(
+      'Week-end (hors budget) · Semaine 99 % · reset dimanche 21h (dans 30 h)',
+    )
+    await ui.unmount()
+  })
+
+  test('option exclure_weekend désactivée : 7 périodes comme avant', { options: { exclure_weekend: false } }, async ($, on) => {
+    world(on, week(10, SUNDAY_RESET), {}, Date.UTC(2026, 10, 23, 9, 0))
+    await start($)
+    const detail = await budgetCmd($)
     expect(detail.text).toContain('Périodes restantes (dont aujourd’hui) : 7')
-    expect(detail.text).toContain('Budget du jour : 14 %') // ceil(98 / 7)
+    expect(detail.text).toContain('Budget du jour : 13 %') // ceil(90 / 7)
+  })
+
+  test('reset déplacé en cours de semaine : suivi tout seul, consommation du jour gardée', async ($, on) => {
+    const { w } = world(on, week(40))
+    await start($)
+    w.limits = week(45)
+    await measure($, w)
+
+    // Le reset passe de mardi 17 à dimanche 15 nov. 21h, sans remise à zéro de l'usage.
+    w.limits = week(46, '2026-11-15T20:00:00.000Z')
+    await measure($, w)
+    expect(w.toasts.some(t => t.startsWith('Reset hebdo déplacé : mardi 21h → dimanche 21h'))).toBe(true)
+    const detail = await budgetCmd($)
+    expect(detail.text).toContain('Baseline (début de période) : 40 %')
+    expect(detail.text).toContain('Consommé aujourd’hui : 6 %')
+    expect(detail.text).toContain('reset dimanche 21h')
+    // Mer. et jeu. comptés, ven.→sam. et sam.→dim. hors budget : ceil(60 / 2) = 30.
+    expect(detail.text).toContain('Jours ouvrés restants (dont aujourd’hui) : 2')
+    expect(detail.text).toContain('Budget du jour : 30 %')
+  })
+
+  test('resetsAt absent : le dernier reset connu est reporté d’une semaine', async ($, on) => {
+    const stored = {
+      v: 1,
+      resetMs: Date.parse('2026-11-22T20:00:00.000Z'), // dimanche 22 nov. 21h, passé
+      periodStart: Date.UTC(2026, 10, 21, 20, 0),
+      baseline: 90,
+      bonus: 0,
+      toasted: [],
+      lastPercent: 95,
+      lastSeen: Date.UTC(2026, 10, 22, 12, 0),
+    }
+    world(on, week(5, undefined), { state: stored }, Date.UTC(2026, 10, 23, 9, 0))
+    await start($)
+    const detail = await budgetCmd($)
+    expect(detail.text).toContain('reset dimanche 21h')
+    expect(detail.text).toContain('Baseline (début de période) : 5 %')
+    expect(detail.text).toContain('Jours ouvrés restants (dont aujourd’hui) : 5')
   })
 
   test('resetsAt absent : prochain mardi 21h00 Europe/Paris', async ($, on) => {
